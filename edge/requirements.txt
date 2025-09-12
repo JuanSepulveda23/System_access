@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+jinja2
+python-multipart
+opencv-python
+numpy
+onnxruntime
+insightface==0.7.3
+requests
+loguru
+PyNaCl
+faiss-cpu
+REQ

@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"/>
+  <title>Control de Acceso</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    video, canvas { width: 100%; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.1); background:#000; }
+    .row { display: flex; gap: 8px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+    button { padding: 12px 14px; font-size: 16px; border-radius: 10px; border: 0; cursor: pointer; }
+    .primary { background: #111; color: #fff; }
+    .secondary { background: #f1f1f1; }
+    .muted { color: #666; }
+    #regPanel { display:none; }
+    input { padding: 10px; font-size: 16px; border-radius: 10px; border: 1px solid #ddd; }
+    label { font-size: 14px; color:#333; display:inline-block; min-width:120px; }
+    small { color:#555; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Control de Acceso</h1>
+    <div class="row">
+      <button id="btnVerify" class="primary">Verificar</button>
+      <button id="btnGoRegister" class="secondary">Registrar rostro</button>
+    </div>
+
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas" style="display:none;"></canvas>
+    <small>Consejo: parpadea suavemente y gira levemente el rostro durante 3 segundos.</small>
+
+    <div id="regPanel" aria-hidden="true">
+      <h3>Registrar nuevo rostro</h3>
+      <div class="row">
+        <label for="nameInput">Nombre</label>
+        <input id="nameInput" placeholder="Ej: Sebastián Sepúlveda" />
+      </div>
+      <div class="row">
+        <label for="ageInput">Edad</label>
+        <input id="ageInput" type="number" min="0" max="120" placeholder="Ej: 28" />
+      </div>
+      <div class="row">
+        <button id="btnRegister" class="secondary">Guardar y registrar</button>
+        <button id="btnCancel" class="secondary">Cancelar</button>
+      </div>
+    </div>
+
+    <p id="status" class="muted">Esperando…</p>
+  </div>
+
+  <script>
+  (() => {
+    const API_BASE = window.API_BASE || 'http://127.0.0.1:8000';
+    let video, canvas, statusEl, btnVerify, btnGoRegister, regPanel, nameInput, ageInput, btnRegister, btnCancel;
+
+    function qs(id){ return document.getElementById(id); }
+    function log(msg){ statusEl.textContent = msg; }
+    function setButtonsEnabled(enabled) {
+      [btnVerify, btnGoRegister, btnRegister, btnCancel].forEach(b => {
+        if (!b) return;
+        b.disabled = !enabled;
+        b.style.opacity = enabled ? '1' : '0.6';
+        b.style.pointerEvents = enabled ? 'auto' : 'none';
+      });
+    }
+
+    async function initCam() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
+          audio: false
+        });
+        video = qs('video'); canvas = qs('canvas'); statusEl = qs('status');
+        video.srcObject = stream; video.muted = true; video.playsInline = true; video.autoplay = true;
+        try { await video.play(); } catch(e) {}
+        setButtonsEnabled(false);
+        const deadline = Date.now() + 5000;
+        while ((!video.videoWidth || !video.videoHeight) && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 100));
+        }
+        if (!video.videoWidth) log('No se pudieron obtener dimensiones de cámara. Revisa permisos.');
+        else { log('Cámara lista.'); setButtonsEnabled(true); }
+      } catch (e) {
+        console.error(e); log('No se pudo acceder a la cámara. Permite el acceso en el navegador.');
+      }
+    }
+
+    function frameBlob() {
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!w || !h) return null;
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, w, h);
+      return new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.9));
+    }
+
+    async function captureBurst(n = 30, intervalMs = 100) {
+      const blobs = [];
+      for (let i=0;i<n;i++){
+        const b = await frameBlob();
+        if (!b) break;
+        blobs.push(b);
+        await new Promise(r => setTimeout(r, intervalMs));
+      }
+      return blobs;
+    }
+
+    async function identify() {
+      log('Preparando… parpadea y mueve levemente la cabeza (≈3s).');
+      setButtonsEnabled(false);
+      const blobs = await captureBurst(30, 100);
+      setButtonsEnabled(true);
+      if (blobs.length < 30) { log('Cámara no lista. Intenta de nuevo.'); return; }
+
+      const fd = new FormData();
+      blobs.forEach((b, i) => fd.append('photo'+i, b, `f${i}.jpg`));
+      try {
+        const res = await fetch(`${API_BASE}/users/identify`, { method: 'POST', body: fd });
+        const text = await res.text();
+        let data = {};
+        try { data = JSON.parse(text); } catch { data = { ok:false, error:'bad_json', raw:text }; }
+        if (!data.ok) {
+          if ((data.error||'').startsWith('spoof:')) {
+            alert('Se ha detectado un posible intento con imagen plana (foto o pantalla). Debe presentarse una persona real frente a la cámara.');
+          }
+          log('No válido. Repite.');
+          return;
+        }
+        if (!data.match) {
+          log(`Sin coincidencia. score=${(data.score||0).toFixed(3)} (umbral ${(data.threshold||0).toFixed(2)})`);
+        } else {
+          const ageStr = (data.age !== null && data.age !== undefined) ? `, ${data.age} años` : '';
+          log(`Bienvenido/a: ${data.name}${ageStr}. score=${(data.score||0).toFixed(3)}`);
+        }
+      } catch (e) { console.error(e); log('Error de red.'); }
+    }
+
+    async function registerFace() {
+      const name = qs('nameInput').value.trim();
+      const age  = qs('ageInput').value.trim();
+      if (!name) { log('Escribe un nombre.'); return; }
+      if (!age)  { log('Escribe la edad.'); return; }
+
+      log('Preparando… parpadea y mueve levemente la cabeza (≈3s).');
+      setButtonsEnabled(false);
+      const blobs = await captureBurst(12, 100);
+      setButtonsEnabled(true);
+      if (blobs.length < 12) { log('Cámara no lista. Intenta de nuevo.'); return; }
+
+      const fd = new FormData();
+      fd.append('name', name);
+      fd.append('age', age);
+      blobs.forEach((b, i) => fd.append('photo'+i, b, `f${i}.jpg`));
+
+      try {
+        const res = await fetch(`${API_BASE}/users/register`, { method: 'POST', body: fd });
+        const text = await res.text();
+        let data = {};
+        try { data = JSON.parse(text); } catch { data = { ok:false, error:'bad_json', raw:text }; }
+        if (!data.ok) {
+          if ((data.error||'').startsWith('spoof:')) {
+            alert('Se ha detectado un posible intento con imagen plana (foto o pantalla). Debe presentarse una persona real frente a la cámara.');
+            return;
+          }
+
+          // already exists
+          if (data.error === 'already_exists' || data.message === 'El rostro ya está registrado') {
+            alert(`El rostro ya está registrado como: ${data.name} (id=${data.user_id}), score=${(data.score||0).toFixed(3)}`);
+            qs('regPanel').style.display = 'none';
+            return;
+          }    
+
+          log('Registro no válido. Repite.');
+          return;
+        }
+        qs('regPanel').style.display = 'none';
+        log(`Registrado: ${data.name}, ${data.age} años`);
+      } catch (e) { console.error(e); log('Error de red.'); }
+    }
+
+    function bind() {
+      btnVerify = qs('btnVerify');
+      btnGoRegister = qs('btnGoRegister');
+      btnRegister = qs('btnRegister');
+      btnCancel = qs('btnCancel');
+      statusEl = qs('status');
+
+      btnVerify.addEventListener('click', identify);
+      btnGoRegister.addEventListener('click', () => {
+        qs('nameInput').value=''; qs('ageInput').value='';
+        qs('regPanel').style.display='block';
+        log('Completa nombre y edad, luego “Guardar y registrar”.');
+      });
+      btnCancel.addEventListener('click', () => {
+        qs('regPanel').style.display='none';
+        log('Registro cancelado.');
+      });
+      btnRegister.addEventListener('click', registerFace);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => { bind(); initCam(); });
+  })();
+  </script>
+</body>
+</html>
+
