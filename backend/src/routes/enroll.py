@@ -11,6 +11,7 @@ router = APIRouter(prefix="/enroll", tags=["enroll"])
 @router.post("")
 def enroll_embedding(payload: EnrollEmbeddingIn):
     db = get_db()
+    
     user = db["users"].find_one({"_id": payload.user_id})
     if not user:
         raise HTTPException(status_code=404, detail="user not found")

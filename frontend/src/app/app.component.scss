@@ -1,0 +1,8 @@
+/* frontend/src/app/app.component.scss */
+.container {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: calc(100vh - 64px); // Ajuste por toolbar
+  background: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%);
+}

@@ -4,8 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from insightface.app import FaceAnalysis
 import math
 import numpy as np
-from ..db import get_db
-from ..models import User, Embedding
+from ..services.mongo import get_db
 from ..utils.base64u import b64u_decode
 from io import BytesIO
 import cv2
@@ -60,8 +59,16 @@ BLINK_MIN_EAR = float(os.getenv("BLINK_MIN_EAR", "0.16"))       # antes 0.19
 BLINK_DROP_RATIO = float(os.getenv("BLINK_DROP_RATIO", "0.15")) # antes 0.20
 MIN_VALID_FRAMES = int(os.getenv("MIN_VALID_FRAMES", "8"))      # antes 10
 YAW_DELTA_MIN = float(os.getenv("YAW_DELTA_MIN", "0.03"))
+
+# Planar / parallax defaults (se pueden sobreescribir por env)
 PLANAR_RATIO_THRESH = float(os.getenv("PLANAR_RATIO_THRESH", "0.80"))
-PARALLAX_MIN = float(os.getenv("PARALLAX_MIN", "0.06"))
+PARALLAX_MIN = float(os.getenv("PARALLAX_MIN", "0.04"))
+
+# Flags para habilitar/deshabilitar checks (útiles para debugging)
+PARALLAX_CHECK = os.getenv("PARALLAX_CHECK", "1") == "1"   # "1" habilitado, "0" deshabilitado
+PLANAR_CHECK = os.getenv("PLANAR_CHECK", "1") == "1"
+# Valor mínimo de parallax en fallback por si landmarks fallan; configurable
+PARALLAX_FALLBACK = float(os.getenv("PARALLAX_FALLBACK", "0.12"))
 
 # backend/src/routes/verify.py
 
@@ -216,39 +223,68 @@ def parallax_index(img_a: np.ndarray, img_b: np.ndarray) -> float:
         return 0.0
     
 def high_freq_energy(img: np.ndarray) -> float:
-#Calcula energía de alta frecuencia usando Laplaciano y FFT ratio
-#Retorna valor >0; valores mayores => más micro-textura (probablemente real skin).
-
+    """
+    Calcula una combinación de métricas:
+      - var(Laplaciano) (micro-textura)
+      - ratio de alta-frecuencia (FFT)
+      - desviación cromática (Cr/ Cb) -> más variación indica piel real
+      - ratio de highlights especulares (posible pantalla/refl.)
+    Retorna un valor raw >0 (mayor => más "live-like")
+    """
     if img is None or img.size == 0:
         return 0.0
     g = _grayscale(img)
-# Small resize for stability
+    # small resize for stability
     h, w = g.shape[:2]
     if h < 32 or w < 32:
         g = cv2.resize(g, (max(32, w), max(32, h)))
-# Laplacian variance (sensible a micro-textura)
+
+    # 1) Laplacian variance (micro-texture)
     lap = cv2.Laplacian(g, cv2.CV_64F)
     lap_var = float(np.var(lap))
+    lap_score = math.log1p(lap_var)  # compress dynamic range
 
-    # FFT high-frequency ratio
+    # 2) FFT high-frequency ratio
     f = np.fft.fft2(g)
     fshift = np.fft.fftshift(f)
     magnitude = np.abs(fshift)
     cy, cx = magnitude.shape[0] // 2, magnitude.shape[1] // 2
-    # center low-frequency window
-    ly, lx = int(magnitude.shape[0]*0.1), int(magnitude.shape[1]*0.1)
+    ly, lx = max(1, int(magnitude.shape[0]*0.08)), max(1, int(magnitude.shape[1]*0.08))
     low = magnitude[cy-ly:cy+ly, cx-lx:cx+lx].sum()
     total = magnitude.sum() + 1e-9
     hf_ratio = float((total - low) / total)  # 0..1 higher => more HF
-    # Combine metrics
-    # Normalize lap_var with log to reduce dynamic range
-    lap_score = math.log1p(lap_var)
-    # Weighted combination
-    score = lap_score * 0.6 + (hf_ratio * 3.0) * 0.4
-    return float(max(0.0, score))
 
-def _normalize_score_raw(x: float, lo: float = 0.0, hi: float = 2.5) -> float:
-    # map raw score to 0..1 using simple clamping/sigmoid-like scaling
+    # 3) Color channel variability in chroma (YCrCb): skin has micro chroma variance
+    try:
+        ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+        cr = ycrcb[:, :, 1].astype(np.float32)
+        cb = ycrcb[:, :, 2].astype(np.float32)
+        cr_std = float(np.std(cr))
+        cb_std = float(np.std(cb))
+        color_var = (cr_std + cb_std) * 0.5
+    except Exception:
+        color_var = 0.0
+    color_score = math.log1p(color_var)
+
+    # 4) Specular highlights ratio: screens/paper with flash often have pixels
+    # very close to white. A high fraction of near-white pixels may indicate display/print.
+    gray = g
+    spec_thresh = 245
+    spec_count = float((gray >= spec_thresh).sum())
+    spec_ratio = spec_count / (gray.size + 1e-9)  # 0..1
+
+    # combine: tune weights empirically (favor lap & hf; color adds confidence; penalize specular)
+    # scale hf_ratio to similar dynamic range
+    hf_scaled = hf_ratio * 3.0
+    raw = lap_score * 0.5 + hf_scaled * 0.25 + color_score * 0.25 - spec_ratio * 2.0
+    return float(max(0.0, raw))
+
+
+def _normalize_score_raw(x: float, lo: float = 0.0, hi: float = 3.5) -> float:
+    """
+    Mapea raw score a [0..1] usando clamp lineal dentro de [lo,hi].
+    El hi se aumentó a 3.5 por la nueva combinación.
+    """
     v = (x - lo) / (hi - lo + 1e-9)
     v = max(0.0, min(1.0, v))
     return v
@@ -297,14 +333,14 @@ def get_cnn_model() -> Optional[CNNPadModel]:
             _CNN_MODEL = None
     return _CNN_MODEL
 def predict_pad(image: np.ndarray, face_roi: Optional[np.ndarray] = None) -> Dict:
-#image: BGR full image or face crop
-#face_roi: optional (x,y,w,h) to crop from image
-#Returns: dict {score, method, details}
-#score: 0..1 where higher = more likely live
-
+    """
+    Predice PAD score 0..1 (higher == live).
+    Fusiona heurística mejorada con modelo CNN ONNX si está disponible.
+    """
     if image is None or image.size == 0:
         return {"score": 0.0, "method": "error", "details": {"reason": "empty_image"}}
 
+    # crop to face_roi if provided
     if face_roi is not None:
         x, y, w, h = face_roi
         x, y = max(0, int(x)), max(0, int(y))
@@ -316,9 +352,9 @@ def predict_pad(image: np.ndarray, face_roi: Optional[np.ndarray] = None) -> Dic
     else:
         crop = image
 
-# Heuristic score
+    # Heuristic score (improved)
     raw = high_freq_energy(crop)
-    heur_score = _normalize_score_raw(raw, lo=0.0, hi=2.5)  # tune hi empirically
+    heur_score = _normalize_score_raw(raw, lo=0.0, hi=3.5)
 
     # CNN score if available
     cnn_score = None
@@ -327,11 +363,11 @@ def predict_pad(image: np.ndarray, face_roi: Optional[np.ndarray] = None) -> Dic
         try:
             cnn_score = model.predict(crop)
         except Exception as e:
-            # if CNN fails, log and ignore
-            print(f"[pad] cnn predict failed: {e}")
+            # log and ignore CNN failures
+            logger.exception("PAD CNN inference failed: %s", e)
             cnn_score = None
 
-    # Fuse scores
+    # Fuse scores: if CNN exists, do weighted average; otherwise use heuristic
     if cnn_score is None:
         score = heur_score
         method = "heuristic"
@@ -339,15 +375,11 @@ def predict_pad(image: np.ndarray, face_roi: Optional[np.ndarray] = None) -> Dic
         score = float(PAD_HEUR_WEIGHT * heur_score + PAD_CNN_WEIGHT * cnn_score)
         method = "fusion"
 
-    return {
-        "score": float(max(0.0, min(1.0, score))),
-        "method": method,
-        "details": {
-            "heur_score": float(heur_score),
-            "cnn_score": (float(cnn_score) if cnn_score is not None else None),
-            "raw_he": float(raw)
-        }
-    }
+    # details for debugging
+    details = {"heur_score": float(heur_score), "raw_he": float(raw), "spec_penalty": None}
+    if cnn_score is not None:
+        details["cnn_score"] = float(cnn_score)
+    return {"score": float(max(0.0, min(1.0, score))), "method": method, "details": details}
 
 def is_live(image: np.ndarray, face_roi: Optional[np.ndarray] = None, threshold: Optional[float] = None) -> bool:
     res = predict_pad(image, face_roi)
@@ -358,6 +390,8 @@ def is_live(image: np.ndarray, face_roi: Optional[np.ndarray] = None, threshold:
 def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.ndarray]]:
     """
     Detección de vida y anti-spoofing con fallback cuando landmarks son poco fiables.
+    Ahora soporta override para sujetos quietos si PAD tiene alta confianza.
+    Retorna (ok:bool, reason:str, embedding:Optional[np.ndarray])
     """
     # detectar cara en cada frame
     faces = []
@@ -396,11 +430,15 @@ def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.n
                 logger.exception("parallax_index failed on pair %d", i)
                 continue
         px = float(np.mean(px_scores)) if px_scores else 0.0
+
+        # If parallax checks are disabled, treat parallax as strong (pass)
+        if not PARALLAX_CHECK:
+            px = max(px, 1.0)
     except Exception:
         logger.exception("liveness anti-spoof preproc failed")
         return False, "postproc_error", None
 
-    # ahora evaluamos blink y fallback
+    # ahora evaluamos blink y otras señales básicas
     try:
         mx = max(ears) if ears else 0.0
         mn = min(ears) if ears else 0.0
@@ -410,37 +448,105 @@ def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.n
         yaw_ok = (abs(yaw_delta) >= YAW_DELTA_MIN)
         enough_frames = len([e for e in ears if e > 0]) >= MIN_VALID_FRAMES
 
-        # Si landmarks parecen inválidos (EAR muy alto/constante), permitir un fallback
+        # Si landmarks parecen inválidos (EAR muy alto/constante), marcar unreliable
         landmarks_unreliable = (mx >= 0.6 and (mx - mn) < 0.02)
+    except Exception:
+        logger.exception("blink/eval failed")
+        return False, "blink_eval_error", None
+
+    # PAD: computar score por frame (si PAD_CHECK habilitado)
+    pad_avg = 0.0
+    pad_max = 0.0
+    pad_scores = []
+    PAD_STILL_THRESHOLD = float(os.getenv("PAD_STILL_THRESHOLD", "0.85"))  # override threshold para sujetos quietos
+    try:
+        if os.getenv("PAD_CHECK", "1") == "1":
+            for idx, (im, bb) in enumerate(zip(imgs, bboxes)):
+                crop = crop_face(im, bb)
+                if crop is None:
+                    continue
+                try:
+                    res = predict_pad(crop)
+                    score = float(res.get("score", 0.0))
+                    pad_scores.append(score)
+                except Exception:
+                    logger.exception("predict_pad failed on frame %d", idx)
+                    continue
+            if pad_scores:
+                pad_avg = float(np.mean(pad_scores))
+                pad_max = float(np.max(pad_scores))
+            else:
+                pad_avg = 0.0
+                pad_max = 0.0
+            logger.info("pad_scores: avg=%.3f max=%.3f samples=%d", pad_avg, pad_max, len(pad_scores))
+    except Exception:
+        logger.exception("pad overall eval failed")
+        pad_avg = 0.0
+        pad_max = 0.0
+        pad_scores = []
+
+    # Decisión basada en PAD:
+    # - si pad_avg >= PAD_THRESHOLD -> OK (PAD supports live)
+    # - si pad_avg < PAD_THRESHOLD:
+    #     * allow override if pad_max >= PAD_STILL_THRESHOLD and (blink or yaw_ok or enough_frames)
+    #     * else reject (pad_low)
+    try:
+        pad_override_for_still = False
+        if os.getenv("PAD_CHECK", "1") == "1":
+            if pad_avg < PAD_THRESHOLD:
+                if pad_max >= PAD_STILL_THRESHOLD and (blink or yaw_ok or enough_frames):
+                    pad_override_for_still = True
+                    logger.info("PAD still-override: pad_max=%.3f >= PAD_STILL_THRESHOLD=%.3f and (blink/yaw/frames) satisfied", pad_max, PAD_STILL_THRESHOLD)
+                else:
+                    logger.info("PAD low: avg=%.3f thresh=%.3f max=%.3f -> rejecting unless other heuristics pass", pad_avg, PAD_THRESHOLD, pad_max)
+                    return False, "pad_low", None
+            else:
+                # pad_avg >= PAD_THRESHOLD -> considered live from PAD
+                logger.info("PAD passes: avg=%.3f >= PAD_THRESHOLD=%.3f", pad_avg, PAD_THRESHOLD)
+    except Exception:
+        logger.exception("pad decision failed")
+        return False, "pad_eval_error", None
+
+    # ahora evaluamos blink y fallback como antes, pero si pad_override_for_still True entonces
+    # no rechazamos por no_blink (permitimos sujeto quieto)
+    try:
         if not blink:
             if landmarks_unreliable:
-                # fallback: requerir parallax fuerte y planar_ratio bajo (más estricto)
-                PARALLAX_FALLBACK = max(PARALLAX_MIN, 0.12)
-                PLANAR_MAX_FALLBACK = min(PLANAR_RATIO_THRESH + 0.05, 0.90)
-                if not (yaw_ok and px >= PARALLAX_FALLBACK and planar_ratio < PLANAR_MAX_FALLBACK):
-                    return False, "no_blink", None
-                logger.info("fallback: landmarks_unreliable but parallax ok (px=%.3f, planar=%.3f)", px, planar_ratio)
+                if PARALLAX_CHECK and not pad_override_for_still:
+                    needed_px = max(PARALLAX_MIN, PARALLAX_FALLBACK)
+                    PLANAR_MAX_FALLBACK = min(PLANAR_RATIO_THRESH + 0.05, 0.90)
+                    if not (yaw_ok and px >= needed_px and planar_ratio < PLANAR_MAX_FALLBACK):
+                        return False, "no_blink", None
+                    logger.info("fallback: landmarks_unreliable but parallax ok (px=%.3f, planar=%.3f)", px, planar_ratio)
+                else:
+                    # if PARALLAX_CHECK disabled or pad_override_for_still true, accept based on yaw or pad override
+                    if pad_override_for_still:
+                        logger.info("accepting despite no_blink due to PAD still-override")
+                    else:
+                        if not yaw_ok:
+                            return False, "no_blink", None
+                        logger.info("fallback: landmarks_unreliable but PARALLAX_CHECK disabled; accepting (yaw_ok=%s)", yaw_ok)
             else:
                 return False, "no_blink", None
     except Exception:
         logger.exception("blink/fallback evaluation failed")
         return False, "blink_eval_error", None
 
-    # Loguear valores para calibración
+    # Loguear valores para calibración (incluimos pad info)
     try:
         logger.info(
-            "ears_stats: max=%.3f min=%.3f drop=%.3f yaw_delta=%.4f planar_ratio=%.3f parallax=%.4f",
-            mx, mn, drop, yaw_delta, planar_ratio, px
+            "ears_stats: max=%.3f min=%.3f drop=%.3f yaw_delta=%.4f planar_ratio=%.3f parallax=%.3f PAD_avg=%.3f PAD_max=%.3f PAD_CHECK=%s PARALLAX_CHECK=%s PLANAR_CHECK=%s",
+            mx, mn, drop, yaw_delta, planar_ratio, px, pad_avg, pad_max, os.getenv("PAD_CHECK", "1"), PARALLAX_CHECK, PLANAR_CHECK
         )
     except Exception:
         logger.exception("logging ears_stats failed")
 
-    # Reglas finales anti-spoof
-    # Si yaw y planar ratio indican plano fuerte -> reject
-    if yaw_ok and planar_ratio >= PLANAR_RATIO_THRESH:
+    # Reglas finales anti-spoof (planar and parallax checks)
+    # Si yaw y planar ratio indican plano fuerte -> reject (solo si enabled and pad override not applied)
+    if PLANAR_CHECK and yaw_ok and planar_ratio >= PLANAR_RATIO_THRESH and not pad_override_for_still:
         return False, "planar_detected", None
-    # Requerir parallax mínimo (ya verificado parcialmente en fallback)
-    if px < PARALLAX_MIN:
+    # Requerir parallax mínimo (solo si enabled and no pad override)
+    if PARALLAX_CHECK and px < PARALLAX_MIN and not pad_override_for_still:
         return False, "low_parallax", None
 
     # Embedding final
@@ -453,7 +559,6 @@ def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.n
         return False, "embedding_error", None
 
     return True, "ok", vec
-
 
 from pydantic import BaseModel
 

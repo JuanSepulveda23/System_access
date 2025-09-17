@@ -62,20 +62,80 @@ async def register_user(request: Request):
         if not imgs:
             return JSONResponse({"ok": False, "error": "no_photos"}, status_code=400)
 
-        ok_liv, reason, probe_vec = liveness_antispoof(imgs)
-        if not ok_liv or probe_vec is None:
-            return JSONResponse({"ok": False, "error": f"spoof:{reason}"}, status_code=400)
+        # Config: permitir fallback cuando no hay parpadeo (por defecto no)
+        ALLOW_REGISTER_NO_BLINK = os.getenv("ALLOW_REGISTER_NO_BLINK", "0") == "1"
+        # Umbral PAD específico para registro/fallback (más estricto por seguridad)
+        PAD_REGISTER_THRESHOLD = float(os.getenv("PAD_REGISTER_THRESHOLD", str(os.getenv('PAD_THRESHOLD', '0.35'))))
+        # Si quieres mayor strictness por defecto, puedes poner PAD_REGISTER_THRESHOLD=0.6
+        try:
+            PAD_REGISTER_THRESHOLD = float(os.getenv("PAD_REGISTER_THRESHOLD", str(0.6)))
+        except Exception:
+            PAD_REGISTER_THRESHOLD = 0.6
 
+        # Liveness / antispoof -> obtiene embedding probe (normalizado) o retorna spoof reason
+        ok_liv, reason, probe_vec = liveness_antispoof(imgs)
+        logger.info("register: liveness result ok=%s reason=%s probe_vec_present=%s", ok_liv, reason, probe_vec is not None)
+
+        # Si liveness falla o no devuelve embedding, manejamos fallback/rechazo
+        if not ok_liv or probe_vec is None:
+            # Si la razón es no_blink, podemos intentar fallback (dependiendo de ALLOW_REGISTER_NO_BLINK)
+            if reason == "no_blink":
+                if not ALLOW_REGISTER_NO_BLINK:
+                    logger.info("register: no_blink and ALLOW_REGISTER_NO_BLINK disabled -> rejecting")
+                    return JSONResponse({"ok": False, "error": f"spoof:{reason}"}, status_code=400)
+
+                # Fallback: extraer embedding de un frame y validar PAD estrictamente sobre el crop
+                logger.info("register: reason is no_blink — attempting fallback embedding extraction (ALLOWED)")
+                try:
+                    faces = face_app.get(imgs[0])
+                    logger.info("register fallback: face_app.get returned %d faces", len(faces) if faces is not None else 0)
+                    if not faces:
+                        logger.warning("register fallback: no faces detected on first frame")
+                        return JSONResponse({"ok": False, "error": f"spoof:{reason}"}, status_code=400)
+                    faces.sort(key=lambda x: (x.bbox[2]-x.bbox[0])*(x.bbox[3]-x.bbox[1]), reverse=True)
+                    last = faces[0]
+                    # obtener crop seguro usando crop_face (importado desde verify)
+                    from .verify import crop_face, predict_pad
+                    crop = crop_face(imgs[0], last.bbox)
+                    if crop is None:
+                        logger.warning("register fallback: unable to build crop for PAD -> rejecting")
+                        return JSONResponse({"ok": False, "error": "spoof:bad_crop"}, status_code=400)
+
+                    pad_res = predict_pad(crop)
+                    pad_score = float(pad_res.get("score", 0.0))
+                    logger.info("register fallback: pad_res=%s pad_score=%.3f required=%.3f", pad_res, pad_score, PAD_REGISTER_THRESHOLD)
+                    if pad_score < PAD_REGISTER_THRESHOLD:
+                        logger.info("register fallback: PAD too low -> rejecting (score=%.3f < %.3f)", pad_score, PAD_REGISTER_THRESHOLD)
+                        return JSONResponse({"ok": False, "error": "spoof:pad_low_fallback", "pad_score": pad_score}, status_code=400)
+
+                    # Si PAD aceptó el crop, extraemos embedding y seguimos
+                    vec = last.normed_embedding.astype(np.float32)
+                    norm = np.linalg.norm(vec)
+                    logger.info("register fallback: embedding norm=%.6f", float(norm))
+                    if norm < 1e-6:
+                        logger.warning("register fallback: extracted embedding has near-zero norm")
+                        return JSONResponse({"ok": False, "error": f"spoof:{reason}"}, status_code=400)
+                    probe_vec = vec / (norm + 1e-9)
+                    logger.info("register fallback: embedding extraction succeeded and PAD passed, continuing registration")
+                except Exception as ex_fallback:
+                    logger.exception("register fallback: embedding extraction exception")
+                    return JSONResponse({"ok": False, "error": "fallback_failed"}, status_code=500)
+            else:
+                # Para otros motivos, devolvemos rechazo (mantener estrictos)
+                logger.info("register: liveness failed with reason=%s (not no_blink) -> rejecting", reason)
+                return JSONResponse({"ok": False, "error": f"spoof:{reason}"}, status_code=400)
+
+        # Normalizar probe (ya sea de liveness o de fallback)
         probe = _normalize(probe_vec.astype(np.float32))
+
         threshold = float(os.getenv("VERIFY_THRESHOLD", 0.35))
 
         db = get_db()
 
-        # build a small cache of users to avoid repeated fetches
+        # Buscar mejor coincidencia en la DB
         best_score = -1.0
         best_user = None
 
-        # iterate embeddings and check corresponding user status
         for emb_doc in db["embeddings"].find({}):
             user_id = emb_doc.get("user_id")
             if not user_id:

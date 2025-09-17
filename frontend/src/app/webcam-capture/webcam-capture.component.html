@@ -1,0 +1,29 @@
+<!-- frontend/src/app/webcam-capture/webcam-capture.component.html -->
+<mat-card class="capture-card">
+  <mat-card-header>
+    <mat-card-title>Acceso con Reconocimiento Facial</mat-card-title>
+    <mat-card-subtitle>Usando Liveness Detection Avanzada y Anti-Spoofing</mat-card-subtitle>
+  </mat-card-header>
+
+  <mat-card-content>
+    <div class="video-container">
+      <video #video autoplay playsinline [class.hidden]="previewImage"></video>
+      <img *ngIf="previewImage" [src]="previewImage" alt="Preview de captura" class="preview">
+      <canvas #canvas style="display: none;"></canvas>
+    </div>
+
+    <div class="status" *ngIf="isCapturing || isProcessing">
+      <mat-progress-spinner mode="indeterminate" diameter="50"></mat-progress-spinner>
+      <p>{{ isCapturing ? 'Capturando ráfaga de frames...' : 'Procesando con IA...' }}</p>
+    </div>
+  </mat-card-content>
+
+  <mat-card-actions>
+    <button mat-raised-button color="primary" (click)="startCapture('identify')" [disabled]="isCapturing || isProcessing">
+      <mat-icon>camera</mat-icon> Identificar
+    </button>
+    <button mat-raised-button color="accent" (click)="startCapture('register')" [disabled]="isCapturing || isProcessing">
+      <mat-icon>person_add</mat-icon> Registrar Nuevo
+    </button>
+  </mat-card-actions>
+</mat-card>

@@ -1,12 +1,60 @@
+version: "3.9"
+
 services:
-  postgres:
-    image: postgres:16
+  mongo:
+    image: mongo:6.0
+    container_name: access_mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
     environment:
-      POSTGRES_USER: app
-      POSTGRES_PASSWORD: app
-      POSTGRES_DB: access
-    ports: ["5432:5432"]
-    volumes: ["pgdata:/var/lib/postgresql/data"]
+      MONGO_INITDB_DATABASE: access_mongo
+      MONGO_INITDB_ROOT_PASSWORD: 123
+    networks:
+      - access_network
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: access_backend
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    environment:
+      DB_TYPE: "mongo"
+      MONGO_URI: "mongodb://mongo:27017"
+      MONGO_DB_NAME: "access_mongo"
+      FACE_CTX_ID: "-1"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../backend/src:/app/src:ro
+      - ../backend/.env:/app/.env:ro
+      - ~/.insightface:/root/.insightface:ro
+    networks:
+      - access_network
+
+  kiosk:
+    build:
+      context: ../edge
+      dockerfile: kiosk/Dockerfile
+    container_name: access_kiosk
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      API_URL: "http://backend:8000"
+      THRESHOLD: "0.35"
+    ports:
+      - "5173:5173"
+    volumes:
+      - ../edge/kiosk:/app:ro
+      - ~/.insightface:/root/.insightface:ro
+    networks:
+      - access_network
 
   traefik:
     image: traefik:v3.0
@@ -14,10 +62,28 @@ services:
       - "--api.insecure=true"
       - "--providers.docker=true"
       - "--entrypoints.web.address=:80"
-    ports: ["80:80","8080:8080"]
+    ports:
+      - "80:80"
+      - "8080:8080"
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock:ro"
+    restart: unless-stopped
+    networks:
+      - access_network
+  
+  frontend:
+    build: ../frontend
+    ports:
+      - "4200:80"  # O el puerto que quieras
+    depends_on:
+      - backend
+    environment:
+      - API_URL=http://backend:8000/api  # Para que Angular apunte al backend interno
 
 volumes:
-  pgdata:
+  mongo_data:
+
+networks:
+  access_network:
+    driver: bridge
 
