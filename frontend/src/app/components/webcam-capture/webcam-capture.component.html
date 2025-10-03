@@ -1,0 +1,20 @@
+<mat-card class="capture-card">
+  <div class="video-container">
+    <video #videoElement autoplay playsinline class="video-stream"></video>
+    <canvas #canvas style="display: none;"></canvas> <!-- ESTE LÍNEA -->
+  </div>
+
+  <div class="status" *ngIf="statusText">
+    <mat-spinner *ngIf="isProcessing" diameter="40"></mat-spinner>
+    <p>{{ statusText }}</p>
+  </div>
+
+  <mat-card-actions>
+    <button mat-raised-button color="primary" (click)="onClickVerify()">Verificar</button>
+    <button mat-raised-button color="accent" (click)="onClickRegister()">Registrar</button>
+  </mat-card-actions>
+</mat-card>
+
+
+
+

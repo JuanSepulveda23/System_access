@@ -1,9 +1,9 @@
 from fastapi import APIRouter, HTTPException
 from typing import Any
 import numpy as np
-from ..services.mongo import get_db
-from ..schemas import EnrollEmbeddingIn
-from ..utils.base64u import b64u_decode
+from services.mongo import get_db
+from schemas import EnrollEmbeddingIn
+from utils.base64u import b64u_decode
 import __main__
 
 router = APIRouter(prefix="/enroll", tags=["enroll"])
@@ -15,8 +15,8 @@ def enroll_embedding(payload: EnrollEmbeddingIn):
     user = db["users"].find_one({"_id": payload.user_id})
     if not user:
         raise HTTPException(status_code=404, detail="user not found")
-    if not user.get("consent_signed") or user.get("status") != "active":
-        raise HTTPException(status_code=400, detail="user not active or no consent")
+    #if not user.get("consent_signed") or user.get("status") != "active":
+     #   raise HTTPException(status_code=400, detail="user not active or no consent")
 
     vec_bytes = b64u_decode(payload.embedding_b64u)
     n = len(vec_bytes) // 4

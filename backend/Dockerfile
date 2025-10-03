@@ -3,7 +3,7 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-WORKDIR /app
+WORKDIR /app/src
 
 # Install minimal OS deps (opencv needs libGL)
 RUN apt-get update && apt-get install -y \
@@ -24,5 +24,5 @@ COPY .env /app/.env
 EXPOSE 8000
 
 # Default command to run backend
-CMD ["uvicorn", "src.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 

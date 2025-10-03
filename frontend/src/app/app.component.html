@@ -1,8 +1,16 @@
-<!-- frontend/src/app/app.component.html -->
-<mat-toolbar color="primary">
-  <span>{{ title }}</span>
+<mat-toolbar color="primary" class="header">
+  <span class="title">Sistema de Reconocimiento Facial</span>
+  <img src="assets/lobo.png" alt="Logo Empresarial" class="logo"> <!-- Agrega tu logo en assets/ -->
 </mat-toolbar>
 
 <div class="container">
-  <app-webcam-capture></app-webcam-capture>
+  <div class="capture-section">
+    <h2>Acceso con Reconocimiento Facial</h2>
+    <p>Usando Liveness Detection y Anti-Spoofing</p>
+    <app-webcam-capture></app-webcam-capture>
+  </div>
 </div>
+
+<footer class="footer">
+  © 2025 Empresa Gopenux - Sistema de Reconocimiento Facial
+</footer>

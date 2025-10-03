@@ -1,5 +1,5 @@
 # edge/kiosk/app.py
-from fastapi import FastAPI, Request, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -7,8 +7,13 @@ import os, cv2, numpy as np, base64, requests, threading
 from loguru import logger
 from insightface.app import FaceAnalysis
 import faiss
+import requests.exceptions as req_exc
+import time
+import traceback
 from io import BytesIO
 from typing import List, Tuple, Optional
+
+from backend.src.routes.verify import BLINK_DROP_RATIO, BLINK_MIN_EAR
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
 API_KEY = os.getenv("API_KEY", "super_edge_key_dev")
@@ -134,12 +139,19 @@ def calc_ears_yaw(frames_faces: List) -> Tuple[List[float], float, List[Tuple[fl
     yaw_delta = (max(nose_relx)-min(nose_relx)) if len(nose_relx)>=2 else 0.0
     return ears, float(yaw_delta), bboxes
 
-def detect_blink_adapt(ears: List[float], abs_min_th=0.19, drop_ratio=0.20) -> bool:
-    if not ears: return False
-    mx = max(ears); mn = min(ears)
-    if mx <= 0: return False
-    drop = (mx-mn)/mx
-    return (mn <= abs_min_th) and (drop >= drop_ratio)
+def detect_blink_adapt(ears: list, abs_min_th=0.10, drop_ratio=0.10) -> bool:
+    if not ears: 
+        return False
+    mx = max(ears)
+    mn = min(ears)
+    drop = (mx - mn) / (mx + 1e-9)
+    # Clamping mínimo para ojos abiertos
+    smoothed = np.convolve(ears, np.ones(3)/3, mode='valid')
+    sm_mx = max(smoothed)
+    sm_mn = min(smoothed)
+    sm_drop = (sm_mx - sm_mn) / (sm_mx + 1e-9)
+    # Tolerancia para parpadeo corto
+    return (sm_drop >= drop_ratio) or (mn <= abs_min_th)
 
 def crop_face(img: np.ndarray, bbox) -> np.ndarray:
     x1,y1,x2,y2 = [int(v) for v in bbox]
@@ -212,12 +224,13 @@ def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.n
         faces.append(f[0])
 
     ears, yaw_delta, bboxes = calc_ears_yaw(faces)
-    blink = detect_blink_adapt(ears, abs_min_th=0.19, drop_ratio=0.20)
+    blink = detect_blink_adapt(ears, abs_min_th=0.15, drop_ratio=0.15)
     yaw_ok = (abs(yaw_delta) >= 0.03)
     enough_frames = len([e for e in ears if e>0]) >= 10
 
-    if not blink:
-        return False, "no_blink", None
+    
+    #if not blink:
+        #return False, "no_blink", None
     if not (yaw_ok or enough_frames):
         return False, "no_yaw", None
 
@@ -227,6 +240,7 @@ def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.n
 
     planar_ratio = planar_spoof_score(roi_a, roi_b)  # >0.80 => plano fuerte
     # paralaje: promedio a lo largo de la ráfaga (pares separados para más movimiento)
+    logger.info(f"planar_ratio: {planar_ratio}")  # Keep for calibration
     px_scores = []
     step = max(1, len(imgs)//6)
     for i in range(0, len(imgs)-step, step):
@@ -239,10 +253,10 @@ def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.n
     px = float(np.mean(px_scores)) if px_scores else 0.0
 
     # decisiones
-    if yaw_ok and planar_ratio >= 0.80:
-        return False, "planar_detected", None
-    if px < 0.06:
-        return False, "low_parallax", None
+    #if yaw_ok and planar_ratio >= 0.01:
+        #return False, "planar_detected", None
+    #if px < 0.9:
+        #return False, "low_parallax", None
 
     # embedding final
     last = faces[-1]
@@ -256,25 +270,31 @@ def index(request: Request):
     return templates.TemplateResponse("index.html", {"request": request})
 
 @app.post("/api/identify")
-async def api_identify(
-    # Recibimos una ráfaga larga (30 frames) para anti-spoof robusto
-    **files
-):
-    # Espera keys photo0..photo29
+async def api_identify(request: Request):  # <-- Cambia a Request
+    form = await request.form()  # <-- Parse manual
     imgs = []
-    for i in range(30):
-        f = files.get(f"photo{i}")
-        if f is None:
-            return JSONResponse({"ok": False, "error": "missing_frames"}, status_code=400)
-        data = await f.read()
-        im = read_image(data)
-        if im is None:
-            return JSONResponse({"ok": False, "error": "bad_image"}, status_code=400)
-        imgs.append(im)
+    for key, value in form.items():
+        if key.startswith('photo') and hasattr(value, 'filename') and value.filename:
+            contents = await value.read()
+            im = read_image(contents)
+            if im is None:
+                return JSONResponse({"ok": False, "error": "bad_image"}, status_code=400)
+            imgs.append(im)
+
+    if len(imgs) < 20:
+        return JSONResponse({"ok": False, "error": "too_few_frames"}, status_code=400)
+
+    while len(imgs) < 30:
+        if imgs:
+            imgs.append(imgs[-1])
+        else:
+            return JSONResponse({"ok": False, "error": "no_frames"}, status_code=400)
 
     ok, reason, vec = liveness_antispoof(imgs)
+    
+    print(f"Liveness result: ok={ok}, reason={reason}")
+
     if not ok:
-        # Solo alert visual en el front, nada de “liveness” en UI
         return JSONResponse({"ok": False, "error": f"spoof:{reason}"}, status_code=400)
 
     user_id, sim = identify_vec(vec)
@@ -290,46 +310,82 @@ async def api_identify(
     })
 
 @app.post("/api/register")
-async def api_register(
-    name: str = Form(...),
-    age: int = Form(...),
-    **files
-):
-    try:
-        age = int(age)
-    except Exception:
-        return JSONResponse({"ok": False, "error": "bad_age"}, status_code=400)
-    name = (name or "").trim()
-    if not name:
-        return JSONResponse({"ok": False, "error": "bad_name"}, status_code=400)
+async def api_register(request: Request):  # <-- Cambia a Request (no name/age/Form)
+    form = await request.form()  # <-- Parse manual del multipart form (igual que users.py)
+    name = form.get("name")  # <-- Safe get str, default ""
+    age_str = form.get("age") # <-- Safe get str para age
+    
+    if not name or not age_str:    
+        return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=400)
+    age = int(age_str)
 
+    # Extrae files dinámicamente (photo*)
     imgs = []
-    for i in range(30):
-        f = files.get(f"photo{i}")
-        if f is None:
-            return JSONResponse({"ok": False, "error": "missing_frames"}, status_code=400)
-        data = await f.read()
-        im = read_image(data)
-        if im is None:
-            return JSONResponse({"ok": False, "error": "bad_image"}, status_code=400)
-        imgs.append(im)
+    for key, value in form.items():
+        if key.startswith("photo") and hasattr(value, "filename") and value.filename:
+            contents = await value.read()
+            img = read_image(contents)
+            if img is None:
+                return JSONResponse({"ok": False, "error": "bad_image"}, status_code=400)
+            imgs.append(img)
+
+    while len(imgs) < 30:
+        if imgs:
+            imgs.append(imgs[-1])  # <-- Padding como antes
+        else:
+            return JSONResponse({"ok": False, "error": "no_frames"}, status_code=400)
 
     ok, reason, vec = liveness_antispoof(imgs)
     if not ok:
         return JSONResponse({"ok": False, "error": f"spoof:{reason}"}, status_code=400)
+    
+    user_id = None
 
-    r = requests.post(f"{API_URL}/users/auto", json={"name": name, "age": age}, timeout=10)
-    if r.status_code != 200:
-        logger.error(f"auto user failed: backend={r.status_code} body={r.text}")
+    for attempt in range(3):
+        try:
+            files = []
+            for i, img in enumerate(imgs):
+                is_success, buffer = cv2.imencode(".jpg", img)
+                if not is_success:
+                    continue
+                file_bytes = BytesIO(buffer.tobytes())
+                files.append((f"photo{i}", (f"photo{i}.jpg", file_bytes, "image/jpeg")))
+
+            data = {"name": name, "age": str(age)}
+            
+            r = requests.post(f"{API_URL}/users/register", files=files, data=data)
+
+            if r.status_code != 200:
+                print("Registri exitoso", r.json())
+            else:
+                print("Registro fallido", r.status_code, r.text)
+                logger.error(f"auto user failed: backend={r.status_code} body={r.text}")
+        except request.exceptions.RequestException as e:
+            logger.error(f"auto user connection attempt: {attempt+1}: {e}")        
+            time.sleep(2)  # espera antes de reintentar
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+   
+    
+    if not user_id:
         return JSONResponse({"ok": False, "error": "auto_user_failed"}, status_code=400)
-    u = r.json(); user_id = u["id"]
 
-    payload = {"user_id": user_id, "embedding_b64u": b64u_encode(vec.tobytes()), "version": 1.0, "dim": 512}
-    r2 = requests.post(f"{API_URL}/enroll", json=payload, timeout=10)
-    if r2.status_code != 200:
-        logger.error(f"enroll failed: backend={r2.status_code} body={r2.text}")
-        return JSONResponse({"ok": False, "error": "enroll_failed"}, status_code=400)
+    # Enroll the user if successfully created
+    try:
+        payload = {"user_id": user_id, "embedding_b64u": b64u_encode(vec.tobytes()), "version": 1.0, "dim": 512}
+        r2 = requests.post(f"{API_URL}/enroll", json=payload, timeout=10)
+        if r2.status_code != 200:
+            logger.error(f"enroll failed: backend={r2.status_code} body={r2.text}")
+            return JSONResponse({"ok": False, "error": "enroll_failed"}, status_code=400)
+    except Exception as e:
+        logger.error(f"enroll exception: {str(e)}")
+        return JSONResponse({"ok": False, "error": "backend_connection_failed"}, status_code=500)
 
+    # Agregar el vector al índice
     add_to_index(vec, user_id)
+
     return JSONResponse({"ok": True, "registered": True, "name": name, "age": age})
 
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}

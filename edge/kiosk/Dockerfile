@@ -17,12 +17,12 @@ RUN apt-get update && apt-get install -y \
     zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY kiosk/requirements.txt /app/requirements.txt
+COPY requirements.txt /app/requirements.txt
 
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY kiosk /app
+COPY . /app
 
 EXPOSE 5173
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "5173"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]

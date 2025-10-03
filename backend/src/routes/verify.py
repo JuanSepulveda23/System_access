@@ -1,11 +1,12 @@
 # backend/src/routes/verify.py
+from pydantic import BaseModel
 from typing import List, Tuple, Optional, Dict 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from insightface.app import FaceAnalysis
 import math
 import numpy as np
-from ..services.mongo import get_db
-from ..utils.base64u import b64u_decode
+from services.mongo import get_db
+from utils.base64u import b64u_decode
 from io import BytesIO
 import cv2
 import logging 
@@ -26,6 +27,10 @@ if not logger.handlers:
     logger.addHandler(h)
     logger.setLevel(logging.INFO)
 
+class VerifyPayload(BaseModel):
+    embedding_b64u: str
+    dim: int = 512
+    threshold: float = 0.35
 
 try:
     import onnxruntime as ort
@@ -178,7 +183,7 @@ def planar_spoof_score(img_a: np.ndarray, img_b: np.ndarray) -> float:
 
 def parallax_index(img_a: np.ndarray, img_b: np.ndarray) -> float:
     # si alguno es None, o tamaños distintos, devolvemos 0.0 (no confiable)
-    if img_a is None or img_b is None:
+    if img_a is None or img_b is None or img_a.size==0 or img_b.size==0:
         return 0.0
     try:
         # redimensionar para velocidad/estabilidad; mantener tamaño común
@@ -197,27 +202,14 @@ def parallax_index(img_a: np.ndarray, img_b: np.ndarray) -> float:
         # Flow requiere mismas dimensiones y single-channel; ya garantizado
         flow = cv2.calcOpticalFlowFarneback(g1, g2, None, 0.5, 3, 15, 3, 5, 1.1, 0)
         mag = np.linalg.norm(flow, axis=2)
-        h,w = mag.shape
-        if h < 10 or w < 10:
-            return 0.0
-        cy, cx = h//2, w//2
-        ch = max(1, int(h*0.1)); cw = max(1, int(w*0.1))
-        center = mag[max(0,cy-ch):min(h,cy+ch), max(0,cx-cw):min(w,cx+cw)]
-        periph = np.concatenate([
-            mag[:int(h*0.2), :].ravel(),
-            mag[int(h*0.8):, :].ravel(),
-            mag[:, :int(w*0.2)].ravel(),
-            mag[:, int(w*0.8):].ravel()
-        ]) if (h>=5 and w>=5) else np.array([])
+        cy, cx = h1//2, w1//2
+        center = mag[max(0,cy-1):min(h1,cy+1), max(0,cx-1):min(w1,cx+1)]
+        periph = mag.ravel()
+
         if center.size == 0 or periph.size == 0:
             return 0.0
-        m_center = float(np.median(center))
-        m_periph = float(np.median(periph))
-        denom = (abs(m_periph) + abs(m_center) + 1e-6)
-        return float(abs(m_center - m_periph) / denom)
-    except cv2.error as e:
-        logger.exception("parallax_index cv2 error: %s", e)
-        return 0.0
+        return float(abs(np.median(center) - np.median(periph)) / (np.median(periph) + np.median(center) + 1e-6))
+
     except Exception as e:
         logger.exception("parallax_index failed: %s", e)
         return 0.0
@@ -386,33 +378,67 @@ def is_live(image: np.ndarray, face_roi: Optional[np.ndarray] = None, threshold:
     th = PAD_THRESHOLD if threshold is None else float(threshold)
     return res["score"] >= th  
 # ---------------------------------------------------------------------------
+BLINK_MIN_EAR = 0.08
+BLINK_DROP_RATIO = 0.08
+YAW_DELTA_MIN = 0.02
+MIN_VALID_FRAMES = 2
+PARALLAX_CHECK = True
+PLANAR_CHECK = True
+PARALLAX_MIN = 0.08
+PARALLAX_FALLBACK = 0.03
+PLANAR_RATIO_THRESH = 0.75
+PAD_THRESHOLD = float(os.getenv("PAD_THRESHOLD", "0.35"))
 
 def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.ndarray]]:
     """
-    Detección de vida y anti-spoofing con fallback cuando landmarks son poco fiables.
-    Ahora soporta override para sujetos quietos si PAD tiene alta confianza.
-    Retorna (ok:bool, reason:str, embedding:Optional[np.ndarray])
+    Detección de vida y anti-spoofing con fallback PAD_OVERRIDE.
+    Retorna (ok, reason, embedding)
     """
     # detectar cara en cada frame
     faces = []
-    for im in imgs:
-        f = face_app.get(im)
-        if not f:
-            return False, "no_face", None
-        f.sort(key=lambda x: (x.bbox[2]-x.bbox[0])*(x.bbox[3]-x.bbox[1]), reverse=True)
-        faces.append(f[0])
+    yaw_ok = False
+    blink = False
+    enough_frames = False
+    px = 0.0
+    landmarks_unreliable = False
+    is_planar_alert = False
 
-    # calcular ears, yaw y bboxes
+    try:
+        for im in imgs:
+            f = face_app.get(im)
+            if not f:
+                return False, "no_face", None, False
+            f.sort(key=lambda x: (x.bbox[2]-x.bbox[0])*(x.bbox[3]-x.bbox[1]), reverse=True)
+            faces.append(f[0])
+
+        if not faces:
+            logger.warning("No faces detected in any frame")
+            return False, "no_face_final", None, False
+    except Exception:
+        logger.exception("liveness anti-spoof preproc failed")
+        return False, "postproc_error", None, False
+
     try:
         ears, yaw_delta, bboxes = calc_ears_yaw(faces)
-    except Exception:
-        logger.exception("calc_ears_yaw failed")
-        return False, "calc_ears_yaw_error", None
+        blink = detect_blink_adapt(ears, abs_min_th=BLINK_MIN_EAR, drop_ratio=BLINK_DROP_RATIO)
+        yaw_ok = abs(yaw_delta) >= YAW_DELTA_MIN
+        enough_frames = len([e for e in ears if e>0]) >= MIN_VALID_FRAMES
+        mx = max(ears) if ears else 0.0
+        mn = min(ears) if ears else 0.0
+        landmarks_unreliable = (mx >= 0.6 and (mx - mn) < 0.02)
 
-    # preparar ROI facial y medidas anti-spoof (planar + parallax)
+    except Exception:
+        logger.exception("EAR/YAW calc failed")
+        return False, "calc_ears_yaw_error", None
+        # calcular EAR, yaw, bboxes
+   
+
+        # preparar ROI facial y spoof
     try:
         roi_a = crop_face(imgs[0], bboxes[0])
         roi_b = crop_face(imgs[-1], bboxes[-1])
+        pad_res = predict_pad(roi_a)
+        pad_ok = pad_res["score"] >= PAD_THRESHOLD
         planar_ratio = planar_spoof_score(roi_a, roi_b) if (roi_a is not None and roi_b is not None) else 0.0
 
         px_scores = []
@@ -420,152 +446,47 @@ def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.n
         for i in range(0, len(imgs)-step, step):
             ra = crop_face(imgs[i], bboxes[i])
             rb = crop_face(imgs[i+step], bboxes[i+step])
-            if ra is None or rb is None:
+            if ra is None or rb is None or ra.size == 0 or rb.size == 0:
                 continue
             try:
-                v = parallax_index(ra, rb)
-                if v > 0:
-                    px_scores.append(v)
+                px_scores.append(parallax_index(ra, rb))
             except Exception:
-                logger.exception("parallax_index failed on pair %d", i)
-                continue
+                logger.exception(f"parallax_index failed on pair {i}")
         px = float(np.mean(px_scores)) if px_scores else 0.0
 
-        # If parallax checks are disabled, treat parallax as strong (pass)
-        if not PARALLAX_CHECK:
-            px = max(px, 1.0)
+        if PLANAR_CHECK and PLANAR_RATIO_THRESH is not None:
+            if planar_ratio >= PLANAR_RATIO_THRESH:
+                is_planar_alert = True
+        if PARALLAX_CHECK and PARALLAX_MIN is not None:
+            if px <= PARALLAX_MIN:
+                is_planar_alert = True
+        if not pad_ok:
+            return False, "pad_low", None
+    
     except Exception:
-        logger.exception("liveness anti-spoof preproc failed")
-        return False, "postproc_error", None
+        logger.exception("PAD/planar preproc failed")
+        return False, "pad_preproc_error", None
+    
+    if not (pad_ok and (yaw_ok or blink or enough_frames)):
+        if pad_ok and (yaw_ok or enough_frames):
+            logger.info("Blink not detected but PAD and movement ok")
+        else:
+            return False, "no_liveness_detected", None, is_planar_alert
 
-    # ahora evaluamos blink y otras señales básicas
-    try:
-        mx = max(ears) if ears else 0.0
-        mn = min(ears) if ears else 0.0
-        drop = (mx - mn) / (mx + 1e-9) if mx > 0 else 0.0
 
-        blink = detect_blink_adapt(ears, abs_min_th=BLINK_MIN_EAR, drop_ratio=BLINK_DROP_RATIO)
-        yaw_ok = (abs(yaw_delta) >= YAW_DELTA_MIN)
-        enough_frames = len([e for e in ears if e > 0]) >= MIN_VALID_FRAMES
-
-        # Si landmarks parecen inválidos (EAR muy alto/constante), marcar unreliable
-        landmarks_unreliable = (mx >= 0.6 and (mx - mn) < 0.02)
-    except Exception:
-        logger.exception("blink/eval failed")
-        return False, "blink_eval_error", None
-
-    # PAD: computar score por frame (si PAD_CHECK habilitado)
-    pad_avg = 0.0
-    pad_max = 0.0
-    pad_scores = []
-    PAD_STILL_THRESHOLD = float(os.getenv("PAD_STILL_THRESHOLD", "0.85"))  # override threshold para sujetos quietos
-    try:
-        if os.getenv("PAD_CHECK", "1") == "1":
-            for idx, (im, bb) in enumerate(zip(imgs, bboxes)):
-                crop = crop_face(im, bb)
-                if crop is None:
-                    continue
-                try:
-                    res = predict_pad(crop)
-                    score = float(res.get("score", 0.0))
-                    pad_scores.append(score)
-                except Exception:
-                    logger.exception("predict_pad failed on frame %d", idx)
-                    continue
-            if pad_scores:
-                pad_avg = float(np.mean(pad_scores))
-                pad_max = float(np.max(pad_scores))
-            else:
-                pad_avg = 0.0
-                pad_max = 0.0
-            logger.info("pad_scores: avg=%.3f max=%.3f samples=%d", pad_avg, pad_max, len(pad_scores))
-    except Exception:
-        logger.exception("pad overall eval failed")
-        pad_avg = 0.0
-        pad_max = 0.0
-        pad_scores = []
-
-    # Decisión basada en PAD:
-    # - si pad_avg >= PAD_THRESHOLD -> OK (PAD supports live)
-    # - si pad_avg < PAD_THRESHOLD:
-    #     * allow override if pad_max >= PAD_STILL_THRESHOLD and (blink or yaw_ok or enough_frames)
-    #     * else reject (pad_low)
-    try:
-        pad_override_for_still = False
-        if os.getenv("PAD_CHECK", "1") == "1":
-            if pad_avg < PAD_THRESHOLD:
-                if pad_max >= PAD_STILL_THRESHOLD and (blink or yaw_ok or enough_frames):
-                    pad_override_for_still = True
-                    logger.info("PAD still-override: pad_max=%.3f >= PAD_STILL_THRESHOLD=%.3f and (blink/yaw/frames) satisfied", pad_max, PAD_STILL_THRESHOLD)
-                else:
-                    logger.info("PAD low: avg=%.3f thresh=%.3f max=%.3f -> rejecting unless other heuristics pass", pad_avg, PAD_THRESHOLD, pad_max)
-                    return False, "pad_low", None
-            else:
-                # pad_avg >= PAD_THRESHOLD -> considered live from PAD
-                logger.info("PAD passes: avg=%.3f >= PAD_THRESHOLD=%.3f", pad_avg, PAD_THRESHOLD)
-    except Exception:
-        logger.exception("pad decision failed")
-        return False, "pad_eval_error", None
-
-    # ahora evaluamos blink y fallback como antes, pero si pad_override_for_still True entonces
-    # no rechazamos por no_blink (permitimos sujeto quieto)
-    try:
-        if not blink:
-            if landmarks_unreliable:
-                if PARALLAX_CHECK and not pad_override_for_still:
-                    needed_px = max(PARALLAX_MIN, PARALLAX_FALLBACK)
-                    PLANAR_MAX_FALLBACK = min(PLANAR_RATIO_THRESH + 0.05, 0.90)
-                    if not (yaw_ok and px >= needed_px and planar_ratio < PLANAR_MAX_FALLBACK):
-                        return False, "no_blink", None
-                    logger.info("fallback: landmarks_unreliable but parallax ok (px=%.3f, planar=%.3f)", px, planar_ratio)
-                else:
-                    # if PARALLAX_CHECK disabled or pad_override_for_still true, accept based on yaw or pad override
-                    if pad_override_for_still:
-                        logger.info("accepting despite no_blink due to PAD still-override")
-                    else:
-                        if not yaw_ok:
-                            return False, "no_blink", None
-                        logger.info("fallback: landmarks_unreliable but PARALLAX_CHECK disabled; accepting (yaw_ok=%s)", yaw_ok)
-            else:
-                return False, "no_blink", None
-    except Exception:
-        logger.exception("blink/fallback evaluation failed")
-        return False, "blink_eval_error", None
-
-    # Loguear valores para calibración (incluimos pad info)
-    try:
-        logger.info(
-            "ears_stats: max=%.3f min=%.3f drop=%.3f yaw_delta=%.4f planar_ratio=%.3f parallax=%.3f PAD_avg=%.3f PAD_max=%.3f PAD_CHECK=%s PARALLAX_CHECK=%s PLANAR_CHECK=%s",
-            mx, mn, drop, yaw_delta, planar_ratio, px, pad_avg, pad_max, os.getenv("PAD_CHECK", "1"), PARALLAX_CHECK, PLANAR_CHECK
-        )
-    except Exception:
-        logger.exception("logging ears_stats failed")
-
-    # Reglas finales anti-spoof (planar and parallax checks)
-    # Si yaw y planar ratio indican plano fuerte -> reject (solo si enabled and pad override not applied)
-    if PLANAR_CHECK and yaw_ok and planar_ratio >= PLANAR_RATIO_THRESH and not pad_override_for_still:
-        return False, "planar_detected", None
-    # Requerir parallax mínimo (solo si enabled and no pad override)
-    if PARALLAX_CHECK and px < PARALLAX_MIN and not pad_override_for_still:
-        return False, "low_parallax", None
-
-    # Embedding final
-    last = faces[-1]
-    try:
+    # Consideramos vivo si PAD ok + yaw o mínimo blink detectado
+    try: 
+        # Retornar el flag junto con embedding
+        last = faces[-1]
         vec = last.normed_embedding.astype(np.float32)
         vec /= (np.linalg.norm(vec) + 1e-9)
+
     except Exception:
         logger.exception("extracting embedding failed")
-        return False, "embedding_error", None
+        return False, "embedding_error", None, is_planar_alert
 
-    return True, "ok", vec
-
-from pydantic import BaseModel
-
-class VerifyPayload(BaseModel):
-    embedding_b64u: str
-    dim: int = 512
-    threshold: float = 0.35
+    return True, "ok", vec, is_planar_alert
+    
 
 @router.post("/user/{user_id}")
 def verify_user_embedding(

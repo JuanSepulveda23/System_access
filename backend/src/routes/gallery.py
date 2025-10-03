@@ -1,8 +1,8 @@
 from fastapi import APIRouter, Response, Depends
-from ..services.gallery import build_gallery_bundle
-from ..schemas import BundleMeta
-from ..security import api_key_guard
-from ..services.mongo import get_db
+from services.gallery import build_gallery_bundle
+from schemas import BundleMeta
+from security import api_key_guard
+from services.mongo import get_db
 
 router = APIRouter(prefix="/gallery", tags=["gallery"])
 

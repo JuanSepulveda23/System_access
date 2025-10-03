@@ -1,0 +1,77 @@
+/* src/app/components/webcam-capture/webcam-capture.component.scss */
+.capture-card {
+  width: 100%;
+  max-width: 500px;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.2);
+  border-radius: 16px;
+  overflow: hidden;
+  animation: fadeIn 0.6s ease-in-out;
+  background: white;
+  margin: 0 auto; /* Centrado horizontal de la card */
+}
+
+.video-container {
+  position: relative;
+  width: 100%;
+  padding-top: 75%; 
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.video-stream {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: auto;
+  object-fit: cover;
+  object-position: center 30%; /* Centra en la cara, ajusta según necesites */
+}
+
+.face-overlay {
+  position: absolute;
+  top: 20%;
+  left: 25%;
+  width: 50%;
+  height: 60%;
+  border: 2px dashed #3f51b5; /* Guía para posicionar cara */
+  border-radius: 50%; /* Círculo para enfoque facial */
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.status {
+  text-align: center;
+  margin-top: 10px ;
+  font-weight: 500;
+  color: #3f51b5;
+  animation: pulse 1.2s infinite;
+}
+
+mat-card-actions {
+  display: flex;
+  justify-content: space-evenly;
+  padding: 16px;
+}
+
+.hidden {
+  display: none;
+}
+
+/* Responsive */
+@media (max-width: 600px) {
+  .capture-card {
+    max-width: 100%;
+  }
+  mat-card-actions button {
+    flex: 1;
+    margin: 0 8px;
+  }
+}
+
+/* Animaciones existentes mantenidas */
+@keyframes fadeIn { /* ... */ }
+@keyframes pulse { /* ... */ }
+
+/* Snackbars existentes mantenidos */

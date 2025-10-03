@@ -1,0 +1,20 @@
+FROM node:24-alpine
+
+# Directorio de trabajo
+WORKDIR /app
+
+# Copiar package.json y package-lock.json primero para cachear npm install
+COPY package*.json ./
+
+# Instalar dependencias
+RUN npm install -g @angular/cli@18.2.4
+RUN npm install
+
+# Copiar todo el código
+COPY . .
+
+# Exponer puerto de ng serve
+EXPOSE 4200
+
+# Comando para levantar Angular en modo desarrollo con live reload
+CMD ["npx", "ng", "serve", "--host", "0.0.0.0", "--port", "4200"]

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
 from typing import Optional, List
-from ..services.mongo import get_db
+from services.mongo import get_db
 from bson.objectid import ObjectId
 
 router = APIRouter(prefix="/admin", tags=["admin"])

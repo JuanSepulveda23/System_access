@@ -1,0 +1,16 @@
+/* src/app/register-dialog/register-dialog.component.scss */
+.full-width {
+  width: 100%;
+  margin-bottom: 16px;
+}
+
+mat-grid-tile {
+  padding: 8px;
+}
+
+/* Responsive */
+@media (max-width: 600px) {
+  .full-width {
+    margin-bottom: 8px;
+  }
+}

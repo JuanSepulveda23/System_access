@@ -1,6 +1,6 @@
 from fastapi import APIRouter
-from ..services.mongo import get_db
-from ..schemas import AccessEventIn, AccessEventOut
+from services.mongo import get_db
+from schemas import AccessEventIn, AccessEventOut
 import __main__
 
 router = APIRouter(prefix="/events", tags=["events"])

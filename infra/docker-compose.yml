@@ -1,17 +1,24 @@
-version: "3.9"
-
 services:
   mongo:
     image: mongo:6.0
     container_name: access_mongo
-    restart: unless-stopped
+    restart: always
     ports:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+      - ./init-mongo.js:/docker-entrypoint-initdb.d/init-mongo.js:ro
     environment:
       MONGO_INITDB_DATABASE: access_mongo
+      MONGO_INITDB_ROOT_USERNAME: root
       MONGO_INITDB_ROOT_PASSWORD: 123
+    command: mongod --bind_ip_all # <-- Verbose logs
+    healthcheck: 
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
     networks:
       - access_network
 
@@ -20,16 +27,26 @@ services:
       context: ../backend
       dockerfile: Dockerfile
     container_name: access_backend
-    restart: unless-stopped
+    restart: always
     depends_on:
       - mongo
     environment:
       DB_TYPE: "mongo"
-      MONGO_URI: "mongodb://mongo:27017"
+      MONGO_URI: "mongodb://root:123@mongo:27017/access_mongo?authSource=admin"
       MONGO_DB_NAME: "access_mongo"
       FACE_CTX_ID: "-1"
+      ALLOW_REGISTER_NO_BLINK: "0"
+      PAD_THRESHOLD: "0.35"
+      PARALLAX_CHECK: "1"
+      PLANAR_CHECK: "1"
     ports:
-      - "8000:8000"
+      - "8001:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 1m30s
+      timeout: 30s
+      retries: 5
+      start_period: 30s
     volumes:
       - ../backend/src:/app/src:ro
       - ../backend/.env:/app/.env:ro
@@ -39,51 +56,46 @@ services:
 
   kiosk:
     build:
-      context: ../edge
-      dockerfile: kiosk/Dockerfile
+      context: ../edge/kiosk
+      dockerfile: Dockerfile
     container_name: access_kiosk
-    restart: unless-stopped
+    restart: always
     depends_on:
       - backend
     environment:
-      API_URL: "http://backend:8000"
+      API_URL: "http://access_backend:8001"
       THRESHOLD: "0.35"
+      API_KEY: "super_edge_key_dev"
+    command: sh -c "sleep 10 && uvicorn app:app --host 0.0.0.0 --port 8000 --reload"  # <-- Add sleep 10s for wait backend ready
     ports:
-      - "5173:5173"
+      - "8000:8000"
     volumes:
       - ../edge/kiosk:/app:ro
       - ~/.insightface:/root/.insightface:ro
     networks:
       - access_network
 
-  traefik:
-    image: traefik:v3.0
-    command:
-      - "--api.insecure=true"
-      - "--providers.docker=true"
-      - "--entrypoints.web.address=:80"
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile.frontend.dev
+    container_name: access_frontend
+    restart: always
+    depends_on:
+      - kiosk
+    environment:
+      API_URL: "http://access_kiosk:8000/api"
     ports:
-      - "80:80"
-      - "8080:8080"
+      - "4200:4200"
+    devices:
+    - "/dev/video0:/dev/video0"
+    privileged: true
     volumes:
-      - "/var/run/docker.sock:/var/run/docker.sock:ro"
-    restart: unless-stopped
+      - ../frontend/src:/usr/share/nginx/html:ro
     networks:
       - access_network
-  
-  frontend:
-    build: ../frontend
-    ports:
-      - "4200:80"  # O el puerto que quieras
-    depends_on:
-      - backend
-    environment:
-      - API_URL=http://backend:8000/api  # Para que Angular apunte al backend interno
-
 volumes:
   mongo_data:
-
 networks:
   access_network:
     driver: bridge
-

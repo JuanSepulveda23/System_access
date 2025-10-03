@@ -1,8 +1,8 @@
 import os
 from nacl import signing
 from nacl.encoding import RawEncoder
-from ..utils.fs import ensure_dir
-from ..utils.base64u import b64u_encode
+from utils.fs import ensure_dir
+from utils.base64u import b64u_encode
 
 SIGNING_DIR = os.getenv("SIGNING_DIR", "./signing")
 PUBKEY_FILE = os.path.join(SIGNING_DIR, "ed25519.pub")

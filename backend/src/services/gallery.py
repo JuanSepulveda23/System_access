@@ -1,9 +1,9 @@
 import os, io, numpy as np
 from datetime import datetime
 from fastapi import HTTPException
-from ..utils.base64u import b64u_encode
+from utils.base64u import b64u_encode
 from .signing import sign_bytes, get_public_key_b64u
-from ..services.mongo import get_db
+from services.mongo import get_db
 
 SIGNING_DIR = os.getenv("SIGNING_DIR", "./signing")
 BUNDLE_NAME = os.getenv("BUNDLE_NAME", "gallery_bundle.npz")
