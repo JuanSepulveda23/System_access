@@ -384,9 +384,9 @@ YAW_DELTA_MIN = 0.02
 MIN_VALID_FRAMES = 2
 PARALLAX_CHECK = True
 PLANAR_CHECK = True
-PARALLAX_MIN = 0.08
-PARALLAX_FALLBACK = 0.03
-PLANAR_RATIO_THRESH = 0.75
+PARALLAX_MIN = 0.02
+PARALLAX_FALLBACK = 0.02
+PLANAR_RATIO_THRESH = 0.90
 PAD_THRESHOLD = float(os.getenv("PAD_THRESHOLD", "0.35"))
 
 def liveness_antispoof(imgs: List[np.ndarray]) -> Tuple[bool, str, Optional[np.ndarray]]:

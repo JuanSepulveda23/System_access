@@ -7,9 +7,8 @@ from fastapi import FastAPI, APIRouter, HTTPException, Form, File, UploadFile, R
 from fastapi.responses import JSONResponse
 from uuid import uuid4
 from typing import Optional, List
-
 from requests import request
-from .verify import liveness_antispoof, face_app
+from .verify import liveness_antispoof, face_app, crop_face, predict_pad
 from services.mongo import get_db
 from utils.base64u import b64u_decode
 import cv2
@@ -120,13 +119,71 @@ async def register_user(request: Request):  # Add request: Request here
         logger.info(f"Liveness result: ok={ok_liv}, reason={reason}")
         
         if planar_alert:
-            logger.warning("Registro detectó posible imagen plana (spoof)")
-            return JSONResponse({
-                "ok": True,
-                "user_id": user_id,
-                "message": "Riesgo de imagen plana detectado, por favor use un rostro vivo",
-                "planar_alert": True
-            }, status_code=200)
+            logger.warning("Registro detectó posible imagen plana (spoof). Intentando override con PAD en crop central...")
+            try:
+                # intentamos obtener un crop del primer frame y evaluar PAD
+                faces = face_app.get(imgs[0])
+                if faces:
+                    faces.sort(key=lambda x: (x.bbox[2]-x.bbox[0])*(x.bbox[3]-x.bbox[1]), reverse=True)
+                    largest = faces[0]
+                    crop = crop_face(imgs[0], largest.bbox)
+                    if crop is not None:
+                        pad_res = predict_pad(crop)
+                        pad_score = float(pad_res.get("score", 0.0))
+                        logger.info("planar_override: PAD result=%s score=%.4f threshold=%s", pad_res, pad_score, PAD_REGISTER_THRESHOLD)
+                        # Si PAD considera vivo, procedemos (anulamos planar_alert)
+                        if pad_score >= PAD_REGISTER_THRESHOLD:
+                            logger.info("planar_override: pad accepted the crop (%.4f >= %.4f), continuing registration", pad_score, PAD_REGISTER_THRESHOLD)
+                            planar_alert = False
+                        else:
+                            logger.info("planar_override: pad rejected (%.4f < %.4f) -> rejecting", pad_score, PAD_REGISTER_THRESHOLD)
+                            return JSONResponse({
+                                "ok": False,
+                                "user_id": None,
+                                "error": "planar_alert",
+                                "message": "Riesgo de imagen plana detectado, por favor use un rostro vivo",
+                                "planar_alert": True,
+                                "pad_score": pad_score
+                            }, status_code=400)
+                    else:
+                        logger.info("planar_override: no se pudo construir crop desde bbox -> rejecting")
+                        return JSONResponse({
+                            "ok": False,
+                            "user_id": None,
+                            "error": "planar_alert",
+                            "message": "Riesgo de imagen plana detectado, por favor use un rostro vivo",
+                            "planar_alert": True
+                        }, status_code=400)
+                else:
+                    logger.info("planar_override: no faces detected on first frame -> rejecting")
+                    return JSONResponse({
+                        "ok": False,
+                        "user_id": None,
+                        "error": "planar_alert",
+                        "message": "Riesgo de imagen plana detectado, por favor use un rostro vivo",
+                        "planar_alert": True
+                    }, status_code=400)
+            except Exception as e:
+                # Capture stack for debugging
+                import traceback as _tb
+                tb = _tb.format_exc()
+                logger.exception("planar_override: exception while trying PAD override: %s", e)
+
+                # Si quieres permitir temporalmente continuar cuando la validación falla,
+                # activa la variable de entorno ALLOW_PLANAR_OVERRIDE_ON_ERROR=1 (solo dev/test).
+                if os.getenv("ALLOW_PLANAR_OVERRIDE_ON_ERROR", "0") == "1":
+                    logger.warning("ALLOW_PLANAR_OVERRIDE_ON_ERROR=1 -> Ignorando error de planar_override y continuando registro.")
+                    planar_alert = False
+                else:
+                    # Devuelve trazas para que puedas depurar desde frontend/devtools
+                    return JSONResponse({
+                        "ok": False,
+                        "user_id": None,
+                        "error": "pad_error",
+                        "message": "Riesgo de imagen plana detectado (error de validación)",
+                        "planar_alert": True,
+                        "trace": tb
+                    }, status_code=500)
         
         # Si liveness falla o no devuelve embedding, manejamos fallback/rechazo
         if not ok_liv or probe_vec is None:
@@ -262,8 +319,14 @@ async def register_user(request: Request):  # Add request: Request here
         db["embeddings"].insert_one(emb_doc)
 
 
-        return {"ok": True, "message": "User registered successfully", "user_id": user_id}
-
+        return {
+                    "ok": True,
+                    "message": "User registered successfully",
+                    "user_id": user_id,
+                    "name": name,
+                    "age": age
+                }
+    
     except Exception as e:
         logger.exception("register_user failed")
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)

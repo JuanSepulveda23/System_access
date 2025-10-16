@@ -187,7 +187,7 @@ private async captureFrameSync(): Promise<void> {
       this.snackBar.open('¡Atención! Se detectó riesgo de imagen plana.', 'OK', { duration: 5000 });
     }
     if (response.ok && response.match) {
-      this.snackBar.open(`Bienvenido, ${response.name}! (Score: ${response.score.toFixed(2)})`, 'OK', { duration: 5000 });
+      this.snackBar.open(`Bienvenido, ${response.name}!`, 'OK', { duration: 5000 });
     } else if (response.ok) {
       this.snackBar.open(`No reconocido (Score: ${response.score.toFixed(2)})`, 'OK', { duration: 5000 });
     } else {
@@ -196,15 +196,27 @@ private async captureFrameSync(): Promise<void> {
   }
 
   private handleRegisterResponse(response: any) {
-    if (response.planar_alert) {
-      this.snackBar.open('¡Atención! Se detectó riesgo de imagen plana.', 'OK', { duration: 5000 });
-    }
-    if (response.ok) {
-      this.snackBar.open(`Registro exitoso: ${response.name}`, 'OK', { duration: 5000 });
-    } else {
-      this.showErrorSnackBar(response.error);
-    }
+  if (response.planar_alert) {
+    this.snackBar.open('¡Atención! Se detectó riesgo de imagen plana.', 'OK', { duration: 5000 });
   }
+
+  // Caso: ya estaba registrado
+  if (response.alredy_registered) {
+    const name = response.name || 'Usuario';
+    this.snackBar.open(`El usuario ${name} ya se encuentra registrado. Si necesitas actualizar datos, contacta al administrador.`, 'Cerrar', { duration: 7000 });
+    return;
+  }
+
+  // Registro exitoso normal
+  if (response.ok) {
+    const displayName = response.name || 'Usuario';
+    this.snackBar.open(`¡Registro completado! Bienvenido(a) ${displayName}.`, 'Cerrar', { duration: 5000 });
+  } else {
+    // Mensaje de error más legible
+    const err = typeof response.error === 'string' ? response.error : (response.message || 'Error en el registro');
+    this.showErrorSnackBar(err);
+  }
+}
 
   private showErrorSnackBar(message: string) {
     this.snackBar.open(message, 'Cerrar', { duration: 5000, horizontalPosition: 'center', verticalPosition: 'top', panelClass: ['error-snackbar'] });

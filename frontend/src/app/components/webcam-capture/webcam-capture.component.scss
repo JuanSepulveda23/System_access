@@ -1,20 +1,25 @@
 /* src/app/components/webcam-capture/webcam-capture.component.scss */
+
+/* Card: ahora usa fondo transparente para integrarse con el app host */
 .capture-card {
   width: 100%;
-  max-width: 500px;
-  box-shadow: 0 6px 20px rgba(0,0,0,0.2);
+  max-width: 520px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.18);
   border-radius: 16px;
   overflow: hidden;
   animation: fadeIn 0.6s ease-in-out;
-  background: white;
-  margin: 0 auto; /* Centrado horizontal de la card */
+  background: rgba(255,255,255,0.06); /* leve contraste sobre el gradiente */
+  margin: 0 auto;
+  backdrop-filter: blur(6px); /* efecto glass sutil */
+  border: 1px solid rgba(255,255,255,0.06);
 }
 
+/* Video: mantener claro y centrado */
 .video-container {
   position: relative;
   width: 100%;
-  padding-top: 75%; 
-  background: #000;
+  padding-top: 75%;
+  background: transparent;
   border-radius: 8px;
   overflow: hidden;
 }
@@ -24,39 +29,66 @@
   top: 0;
   left: 0;
   width: 100%;
-  height: auto;
+  height: 100%;
   object-fit: cover;
-  object-position: center 30%; /* Centra en la cara, ajusta según necesites */
+  object-position: center 30%;
 }
 
+/* Overlay guía facial */
 .face-overlay {
   position: absolute;
   top: 20%;
   left: 25%;
   width: 50%;
   height: 60%;
-  border: 2px dashed #3f51b5; /* Guía para posicionar cara */
-  border-radius: 50%; /* Círculo para enfoque facial */
-  opacity: 0.5;
+  border: 2px dashed rgba(63,81,181,0.6);
+  border-radius: 50%;
+  opacity: 0.6;
   pointer-events: none;
 }
 
+/* Status text */
 .status {
   text-align: center;
   margin-top: 10px ;
   font-weight: 500;
-  color: #3f51b5;
+  color: #283593;
   animation: pulse 1.2s infinite;
 }
 
+/* Mat-card actions: quitar fondo blanco y distribuir */
 mat-card-actions {
   display: flex;
-  justify-content: space-evenly;
+  justify-content: center;
+  gap: 16px;
   padding: 16px;
+  background: transparent; /* quitar el rectángulo blanco */
 }
 
-.hidden {
-  display: none;
+/* Botones: nuevos colores y estilos */
+mat-card-actions button {
+  min-width: 110px;
+  padding: 8px 18px;
+  border-radius: 8px;
+  box-shadow: 0 6px 14px rgba(0,0,0,0.12);
+  color: #fff;
+  border: none;
+  text-transform: none;
+}
+
+/* botón 1 (Verificar) — azul oscuro */
+mat-card-actions button:nth-child(1) {
+  background: linear-gradient(180deg, #334db0 0%, #2e5cb8 100%);
+}
+
+/* botón 2 (Registrar) — rosa/coral */
+mat-card-actions button:nth-child(2) {
+  background: linear-gradient(180deg, #ffb36b 0%, #ff9c40 100%);
+}
+
+/* Si usas mat-raised-button, forzamos color por si material overriding */
+mat-card-actions button.mat-raised-button {
+  background: unset; /* prevenimos conflicto con attribute color */
 }
 
 /* Responsive */
@@ -70,8 +102,6 @@ mat-card-actions {
   }
 }
 
-/* Animaciones existentes mantenidas */
-@keyframes fadeIn { /* ... */ }
-@keyframes pulse { /* ... */ }
-
-/* Snackbars existentes mantenidos */
+/* Animaciones */
+@keyframes fadeIn { from { opacity: 0; transform: translateY(10px);} to { opacity:1; transform: none; }}
+@keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.7; } 100% { opacity: 1; } }
