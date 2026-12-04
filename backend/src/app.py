@@ -1,6 +1,5 @@
 import os, time, logging
 from dotenv import load_dotenv
-from sympy import false
 load_dotenv()
 from fastapi import FastAPI, APIRouter, Request, UploadFile, File, Form
 from fastapi.responses import JSONResponse
@@ -46,7 +45,7 @@ def health_check():
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.exception(f"Unhandled exception: {str(exc)}")  # <-- Logs full stack trace
-    return JSONResponse({"ok": false, "error": "internal_server_error", "detail": str(exc)}, status_code=500)
+    return JSONResponse({"ok": False, "error": "internal_server_error", "detail": str(exc)}, status_code=500)
 
 @app.on_event("startup")
 def startup_create_tables():
